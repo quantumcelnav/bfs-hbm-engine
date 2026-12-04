@@ -70,14 +70,18 @@ module hbm4_dfi_model #(
         end
     endfunction
 
-    // One linear index per 128-bit DFI word, derived from the DECODED address.
+    // One linear index per 64-bit unit, derived from the DECODED address. A
+    // READ returns four units (two 128-bit DFI words), so a column spans four.
+    // 4 Dec 2026: this was `* 2`, which made units 2-3 of column c the same
+    // storage as units 0-1 of column c+1. sim/check_oracle.py used the same
+    // formula, so the oracle agreed with the model and could not see it.
     function automatic logic [63:0] widx(input logic [BANK_BITS-1:0] b,
                                          input logic [ROW_BITS-1:0]  r,
                                          input logic [COL_BITS-1:0]  c,
                                          input int unsigned          half);
         widx = ((({{(64-ROW_BITS){1'b0}}, r} << BANK_BITS) |
                   {{(64-BANK_BITS){1'b0}}, b}) << COL_BITS |
-                  {{(64-COL_BITS){1'b0}}, c}) * 2 + 64'(half);
+                  {{(64-COL_BITS){1'b0}}, c}) * 4 + 64'(half);
     endfunction
 
     always_ff @(posedge clk or negedge rst_n) begin

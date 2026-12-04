@@ -67,6 +67,8 @@ module bfs_ctrl #(
 );
 
     localparam int unsigned VERTS_PER_BEAT = AXI_DATA_W / 32;   // 8
+    localparam int unsigned LANE_BITS      = $clog2(VERTS_PER_BEAT);
+    localparam int unsigned BEAT_BYTES_LG  = LANE_BITS + 2;      // 5: 32-byte beats
 
     typedef enum logic [3:0] {
         S_IDLE        = 4'd0,
@@ -80,7 +82,8 @@ module bfs_ctrl #(
         S_SCATTER_RD  = 4'd8,   // bitmap check for current neighbor
         S_SCATTER_CHK = 4'd9,   // evaluate check; issue set if unvisited
         S_NEXT_EDGE   = 4'd10,  // advance within beat / to next beat
-        S_DONE        = 4'd11
+        S_DONE        = 4'd11,
+        S_WAIT_PTR2   = 4'd12   // row_ptr[u+1] in the next beat (u in lane 7)
     } state_t;
 
     state_t state;
@@ -114,9 +117,25 @@ module bfs_ctrl #(
     logic [VERTEX_W-1:0]    cur_neighbor;
     logic [31:0]            edge_beats;   // ceil(edge_remaining / VERTS_PER_BEAT)
 
-    assign ptr_req_addr  = ROW_BASE + {{(AXI_ADDR_W-VERTEX_W-2){1'b0}}, cur_vid, 2'b00};
-    assign edge_req_addr = COL_BASE + {2'b00, edge_start, 2'b00};
-    assign edge_beats    = (edge_remaining + VERTS_PER_BEAT - 1) / VERTS_PER_BEAT;
+    // AXI ALIGNMENT, fixed 4 Dec 2026. On a 256-bit bus the word at byte
+    // address A arrives in lane (A/4) mod 8 of the ALIGNED beat. This module
+    // used to request unaligned addresses and read row_ptr[u] from bits[31:0]
+    // regardless, which only worked against tb/hbm_mem_model.sv: that stub
+    // returns data starting at whatever address it is given. The first run
+    // through hbm_ctrl_rd -- a controller that decodes addresses as a real one
+    // does -- reached 3 of 8 vertices. Requests are now beat-aligned and each
+    // word is taken from its own lane.
+    logic [AXI_ADDR_W-1:0]  ptr_byte_addr, edge_byte_addr;
+    logic [LANE_BITS-1:0]   ptr_lane, edge_lane;
+    logic [31:0]            edge_lane32;
+    assign ptr_byte_addr  = ROW_BASE + {{(AXI_ADDR_W-VERTEX_W-2){1'b0}}, cur_vid, 2'b00};
+    assign edge_byte_addr = COL_BASE + {2'b00, edge_start, 2'b00};
+    assign ptr_lane       = ptr_byte_addr [BEAT_BYTES_LG-1:2];
+    assign edge_lane      = edge_byte_addr[BEAT_BYTES_LG-1:2];
+    assign edge_lane32    = {{(32-LANE_BITS){1'b0}}, edge_lane};
+    assign ptr_req_addr   = {ptr_byte_addr [AXI_ADDR_W-1:BEAT_BYTES_LG], {BEAT_BYTES_LG{1'b0}}};
+    assign edge_req_addr  = {edge_byte_addr[AXI_ADDR_W-1:BEAT_BYTES_LG], {BEAT_BYTES_LG{1'b0}}};
+    assign edge_beats     = (edge_lane32 + edge_remaining + VERTS_PER_BEAT - 1) / VERTS_PER_BEAT;
     assign edge_req_len  = edge_beats[7:0] - 8'd1;
     assign cur_neighbor  = beat_buf[beat_idx][VERTEX_W-1:0];
 
@@ -138,7 +157,8 @@ module bfs_ctrl #(
             S_FETCH_PTR: begin
                 rd_req_valid = 1'b1;
                 rd_req_addr  = ptr_req_addr;
-                rd_req_len   = 8'd0;
+                // row_ptr[u+1] spills into the next beat when u sits in the last lane.
+                rd_req_len   = (ptr_lane == LANE_BITS'(VERTS_PER_BEAT-1)) ? 8'd1 : 8'd0;
             end
             S_ISSUE_EDGES: begin
                 rd_req_valid = 1'b1;
@@ -177,7 +197,8 @@ module bfs_ctrl #(
     end
 
     // Accept beats in both ptr-fetch and edge-fetch states
-    assign beat_ready = (state == S_WAIT_PTR) || (state == S_RECV_BEAT);
+    assign beat_ready = (state == S_WAIT_PTR) || (state == S_WAIT_PTR2) ||
+                        (state == S_RECV_BEAT);
 
     // Frontier FIFO write: enqueue source in S_INIT, new vertices in S_SCATTER_CHK
     always_comb begin
@@ -267,12 +288,24 @@ module bfs_ctrl #(
                         state <= S_WAIT_PTR;
                 end
 
-                // Beat contains row_ptr[u] in bits[31:0] and row_ptr[u+1] in bits[63:32].
+                // row_ptr[u] is in lane ptr_lane; row_ptr[u+1] in the next lane,
+                // or in lane 0 of a second beat when u is in the last lane.
                 S_WAIT_PTR: begin
                     if (beat_valid && beat_ready) begin
-                        edge_start <= beat_data[31:0];
-                        edge_end   <= beat_data[63:32];
-                        state      <= S_CHECK_EDGES;
+                        edge_start <= beat_data[32*ptr_lane +: 32];
+                        if (ptr_lane == LANE_BITS'(VERTS_PER_BEAT-1)) begin
+                            state <= S_WAIT_PTR2;
+                        end else begin
+                            edge_end <= beat_data[32*(ptr_lane+1) +: 32];
+                            state    <= S_CHECK_EDGES;
+                        end
+                    end
+                end
+
+                S_WAIT_PTR2: begin
+                    if (beat_valid && beat_ready) begin
+                        edge_end <= beat_data[31:0];
+                        state    <= S_CHECK_EDGES;
                     end
                 end
 
@@ -287,7 +320,7 @@ module bfs_ctrl #(
                 S_ISSUE_EDGES: begin
                     if (rd_req_valid && rd_req_ready) begin
                         beat_edges_remaining <= edge_remaining;
-                        beat_idx             <= '0;
+                        beat_idx             <= edge_lane;   // first edge's lane
                         state                <= S_RECV_BEAT;
                     end
                 end
@@ -297,7 +330,8 @@ module bfs_ctrl #(
                     if (beat_valid) begin
                         for (int i = 0; i < VERTS_PER_BEAT; i++)
                             beat_buf[i] <= beat_data[32*i +: 32];
-                        beat_idx <= '0;
+                        // beat_idx is set by whoever sent us here: the first
+                        // edge's lane on the first beat, 0 on every later one.
                         state    <= S_SCATTER_RD;
                     end
                 end

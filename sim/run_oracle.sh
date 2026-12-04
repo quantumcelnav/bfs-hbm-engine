@@ -34,7 +34,7 @@ fi
 
 verilator --binary -Wno-fatal -Wno-DECLFILENAME --timing -j 4 \
   -o ctrl_sim --Mdir sim/obj -Irtl -Itb \
-  tb/hbm_ctrl_rd_tb.sv rtl/hbm_ctrl_rd.sv tb/hbm4_dfi_model.sv > /dev/null
+  tb/hbm_ctrl_rd_tb.sv rtl/hbm_ctrl_rd.sv rtl/bist_sig.sv tb/hbm4_dfi_model.sv > /dev/null
 
 ./sim/obj/ctrl_sim | sed -n '/===/,/stream written/p'
 echo

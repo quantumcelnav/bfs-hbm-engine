@@ -28,7 +28,8 @@ def mix(i: int) -> int:
 
 
 def widx(bank, row, col, half):
-    return ((((row << BANK_BITS) | bank) << COL_BITS) | col) * 2 + half
+    # Four 64-bit units per column: one READ returns two 128-bit DFI words.
+    return ((((row << BANK_BITS) | bank) << COL_BITS) | col) * 4 + half
 
 
 def expected_lines():

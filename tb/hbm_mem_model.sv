@@ -87,8 +87,6 @@ module hbm_mem_model #(
             rstate          <= RS_IDLE;
             txn_rd          <= '0;
             s_axi_rvalid    <= 1'b0;
-            s_axi_rlast     <= 1'b0;
-            s_axi_rdata     <= '0;
             delay_cnt       <= '0;
             beats_remaining <= '0;
             cur_addr        <= '0;
@@ -114,20 +112,11 @@ module hbm_mem_model #(
                 end
 
                 RS_DATA: begin
-                    // Build beat data from memory
                     s_axi_rvalid <= 1'b1;
-                    for (int w = 0; w < WORDS_PER_BEAT; w++) begin
-                        s_axi_rdata[32*w +: 32] <=
-                            (((cur_addr >> 2) + w) < MEM_DEPTH_WORDS)
-                            ? mem[(cur_addr >> 2) + w]
-                            : 32'hDEAD_BEEF;
-                    end
-                    s_axi_rlast <= (beats_remaining == '0);
 
                     if (s_axi_rvalid && s_axi_rready) begin
                         if (beats_remaining == '0) begin
                             s_axi_rvalid <= 1'b0;
-                            s_axi_rlast  <= 1'b0;
                             rstate       <= RS_IDLE;
                         end else begin
                             cur_addr        <= cur_addr + BYTES_PER_BEAT;
@@ -139,6 +128,19 @@ module hbm_mem_model #(
                 default: rstate <= RS_IDLE;
             endcase
         end
+    end
+
+    // Beat data and RLAST follow cur_addr combinationally. 4 Dec 2026: they
+    // used to be registered from cur_addr in the same cycle cur_addr advanced,
+    // so a consumer that accepted two beats back to back was handed the first
+    // beat twice. The BFS engine always paused between beats, which hid it,
+    // until row_ptr reads in the last lane needed a two-beat burst taken at
+    // full rate.
+    always_comb begin
+        for (int w = 0; w < WORDS_PER_BEAT; w++)
+            s_axi_rdata[32*w +: 32] = (((cur_addr >> 2) + w) < MEM_DEPTH_WORDS)
+                                      ? mem[(cur_addr >> 2) + w] : 32'hDEAD_BEEF;
+        s_axi_rlast = s_axi_rvalid && (beats_remaining == '0);
     end
 
     // Initialisation task — called from testbench
